@@ -40,7 +40,7 @@ private:
     std::future<Result> m_pending;
 
     static Result read_result(const std::filesystem::path& file);
-    bool show_menu(SDL_Window* window, backend::YtResolver& resolver, const Result& result);
+    void confirm_update(SDL_Window* window, backend::YtResolver& resolver, const Result& result);
     Result run(const std::filesystem::path& install, const std::wstring& action,
                const std::atomic<bool>* cancelled = nullptr, const std::wstring& release_tag = {});
     static void show_message(SDL_Window* window, const std::string& message, bool error = false);

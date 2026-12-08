@@ -95,7 +95,7 @@ PortableUpdate::Result PortableUpdate::run(const std::filesystem::path& install,
                 std::ifstream input(status, std::ios::binary);
                 auto state = nlohmann::json::parse(input);
                 if (state.value("state", "") == "progress") {
-                    m_progress.store(std::clamp(state.value("progress", 0), 0, 99));
+                    m_progress.store(std::clamp(state.value("progress", 0), m_progress.load(), 99));
                 }
             } catch (...) {}
             if (cancelled && cancelled->load()) {
@@ -133,59 +133,54 @@ void PortableUpdate::open_menu() {
     });
 }
 
-bool PortableUpdate::show_menu(SDL_Window* window, backend::YtResolver& resolver, const Result& result) {
-    std::vector<SDL_MessageBoxButtonData> buttons{
-        {SDL_MESSAGEBOX_BUTTON_ESCAPEKEY_DEFAULT, 0, "Fechar"},
-    };
+void PortableUpdate::confirm_update(SDL_Window* window, backend::YtResolver& resolver, const Result& result) {
     const auto& app = result.app;
-    if (result.extractor.state == "available") buttons.push_back({0, 1, "Atualizar YouTube"});
-    if (app.state == "ready") buttons.push_back({0, 3, "Reiniciar e aplicar"});
-    else if (app.state == "available") buttons.push_back({0, 2, "Baixar Freenamp"});
+    const bool update_app = app.state == "available" || app.state == "ready";
+    const bool update_extractor = result.extractor.state == "available";
+    if (!update_app && !update_extractor) {
+        if (app.state == "error") show_message(window, app.message, true);
+        else if (result.extractor.state == "error") show_message(window, result.extractor.message, true);
+        else show_message(window, "Freenamp já está atualizado.");
+        return;
+    }
 
-    std::string description = "Freenamp instalado: " FREENAMP_VERSION "\n";
-    if (app.state == "ready") description += "Freenamp " + app.version + " pronto para instalar.";
-    else if (app.state == "available") description += "Disponivel no GitHub: " + app.version;
-    else description += app.message;
-    if (!result.extractor.message.empty()) description += "\n" + result.extractor.message;
+    const std::string version = update_app ? app.version : FREENAMP_VERSION;
+    const std::string description = "Quer atualizar para a versão " + version + "?";
+    const SDL_MessageBoxButtonData buttons[]{
+        {0, 1, "Sim"},
+        {SDL_MESSAGEBOX_BUTTON_ESCAPEKEY_DEFAULT | SDL_MESSAGEBOX_BUTTON_RETURNKEY_DEFAULT, 0, "Não"},
+    };
     const SDL_MessageBoxData dialog{
-        SDL_MESSAGEBOX_INFORMATION, window, "Atualizacoes", description.c_str(),
-        static_cast<int>(buttons.size()), buttons.data(), nullptr
+        SDL_MESSAGEBOX_INFORMATION | SDL_MESSAGEBOX_BUTTONS_LEFT_TO_RIGHT,
+        window, "Atualizações", description.c_str(), 2, buttons, nullptr
     };
     int clicked = 0;
-    if (SDL_ShowMessageBox(&dialog, &clicked) != 0) return false;
-    if (clicked == 3 && app.state == "ready") {
-        try {
-            const auto result_file = m_install_dir / last_update_file;
-            const auto release_tag = L"v" + std::wstring(app.version.begin(), app.version.end());
-            HANDLE process = launch_updater(m_install_dir, L"ApplyApp", result_file, release_tag, GetCurrentProcessId());
-            CloseHandle(process);
-            return true;
-        } catch (const std::exception& error) {
-            show_message(window, error.what(), true);
+    if (SDL_ShowMessageBox(&dialog, &clicked) != 0 || clicked != 1) return;
+
+    m_progress.store(0);
+    m_progress_message = "Atualizando Freenamp...";
+    SDL_SetWindowTitle(window, "Freenamp - Atualizando...");
+    m_pending = std::async(std::launch::async, [this, app, update_extractor, &resolver] {
+        Result application{app};
+        if (app.state == "available") {
+            const auto tag = L"v" + std::wstring(app.version.begin(), app.version.end());
+            application = run(m_install_dir, L"StageApp", &m_cancelled, tag);
+            if (application.state == "error") return application;
         }
-    } else if (clicked == 1 || clicked == 2) {
-        m_progress.store(0);
-        m_progress_message = clicked == 1 ? "Atualizando YouTube..." : "Atualizando Freenamp...";
-        SDL_SetWindowTitle(window, clicked == 1 ? "Freenamp - Atualizando YouTube..." : "Freenamp - Buscando atualizacao...");
-        m_pending = std::async(std::launch::async, [this, install = m_install_dir, clicked, version = app.version, &resolver] {
-            if (clicked == 2) {
-                const auto release_tag = L"v" + std::wstring(version.begin(), version.end());
-                return run(install, L"StageApp", &m_cancelled, release_tag);
+        if (update_extractor && !m_cancelled.load()) {
+            auto extractor = run(m_install_dir, L"StageExtractor", &m_cancelled);
+            if (extractor.state == "ready") {
+                m_progress.store(90);
+                resolver.run_while_idle([&] {
+                    if (m_cancelled.load()) extractor = {"error", "Atualizacao cancelada.", {}};
+                    else extractor = run(m_install_dir, L"ApplyExtractor");
+                });
             }
-            auto result = run(install, L"StageExtractor", &m_cancelled);
-            if (result.state != "ready") return result;
-            m_progress.store(90);
-            resolver.run_while_idle([&] {
-                if (m_cancelled.load()) {
-                    result = {"error", "Atualizacao do YouTube cancelada.", {}};
-                } else {
-                    result = run(install, L"ApplyExtractor");
-                }
-            });
-            return result;
-        });
-    }
-    return false;
+            if (application.state != "ready") return extractor;
+            application.extractor = extractor;
+        }
+        return application;
+    });
 }
 
 bool PortableUpdate::update(SDL_Window* window, backend::YtResolver& resolver) {
@@ -194,13 +189,21 @@ bool PortableUpdate::update(SDL_Window* window, backend::YtResolver& resolver) {
     try {
         auto result = m_pending.get();
         SDL_SetWindowTitle(window, "Freenamp");
-        if (result.state == "checked") return show_menu(window, resolver, result);
-        if (result.state == "ready") {
-            result.app = result;
-            return show_menu(window, resolver, result);
+        if (result.state == "checked") {
+            confirm_update(window, resolver, result);
+        } else if (result.state == "ready") {
+            if (result.extractor.state == "error") {
+                show_message(window, "O Freenamp será atualizado. O resolvedor do YouTube poderá ser atualizado em outra tentativa.\n"
+                                     + result.extractor.message, true);
+            }
+            const auto tag = L"v" + std::wstring(result.version.begin(), result.version.end());
+            HANDLE process = launch_updater(m_install_dir, L"ApplyApp", m_install_dir / last_update_file,
+                                            tag, GetCurrentProcessId());
+            CloseHandle(process);
+            return true;
+        } else if (result.state == "error") {
+            show_message(window, result.message, true);
         }
-        const auto message = result.message + (result.version.empty() ? "" : "\nVersao: " + result.version);
-        show_message(window, message, result.state == "error");
     } catch (const std::exception& error) {
         SDL_SetWindowTitle(window, "Freenamp");
         show_message(window, error.what(), true);
@@ -215,12 +218,10 @@ void PortableUpdate::restore_result(SDL_Window* window) {
     const auto result = read_result(file);
     if (result.state != "success" && result.state != "error") return;
     std::filesystem::remove(file, ignored);
-    if (result.state == "success" && result.version == FREENAMP_VERSION) {
-        show_message(window, "Freenamp atualizado para a versao " FREENAMP_VERSION ".");
-    } else if (result.state == "success") {
+    if (result.state == "success" && result.version != FREENAMP_VERSION) {
         show_message(window, "O atualizador esperava a versao " + result.version +
                              ", mas o Freenamp iniciou na versao " FREENAMP_VERSION ".", true);
-    } else {
+    } else if (result.state == "error") {
         show_message(window, result.message, true);
     }
 }
