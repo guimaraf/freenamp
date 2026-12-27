@@ -100,6 +100,7 @@ private:
     std::unordered_map<std::string, TrackMetadata> m_metadata_cache;  // id -> TrackMetadata
 
     std::string run_extractor(const std::vector<std::string>& args) const;
+    void wait_until_available(double available_at) const;
 };
 
 } // namespace freenamp::backend

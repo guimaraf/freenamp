@@ -490,6 +490,16 @@ std::string YtResolver::run_extractor(const std::vector<std::string>& args) cons
     return result.success ? result.text : std::string{};
 }
 
+// YouTube answers 403 when a stream is opened before the time yt-dlp reports in "available_at".
+void YtResolver::wait_until_available(double available_at) const {
+    using namespace std::chrono;
+    const auto give_up = steady_clock::now() + seconds(15); // A wrong clock must not block playback.
+    while (!m_cancelled.load() && steady_clock::now() < give_up &&
+           duration<double>(system_clock::now().time_since_epoch()).count() < available_at) {
+        std::this_thread::sleep_for(milliseconds(50));
+    }
+}
+
 std::string YtResolver::get_last_error() const {
     return last_resolver_error ? last_resolver_error : "";
 }
@@ -573,6 +583,16 @@ std::optional<TrackMetadata> YtResolver::resolve_track_info(const std::string& u
                 for (const auto& [name, value] : headers->items()) {
                     if (value.is_string()) track.http_headers.emplace(name, value.get<std::string>());
                 }
+            }
+        }
+
+        if (track.is_resolved) {
+            if (const auto available_at = j.find("available_at"); available_at != j.end() && available_at->is_number()) {
+                wait_until_available(available_at->get<double>());
+            }
+            if (m_cancelled.load()) {
+                last_resolver_error = "Resolucao cancelada";
+                return std::nullopt;
             }
         }
 
